@@ -1,0 +1,15 @@
+FROM docker.io/library/ros:jazzy-ros-base
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV ROS_DOMAIN_ID=42
+
+# demo_nodes_* are desktop-variant packages in REP 2001, so add them explicitly.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ros-jazzy-demo-nodes-cpp \
+      ros-jazzy-demo-nodes-py \
+      python3-venv \
+      python3-pip \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
