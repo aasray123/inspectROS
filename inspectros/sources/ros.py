@@ -817,3 +817,24 @@ class RosSource:
         except Exception:
             pass
 
+        pid_index = self._pid_index()
+        current_nodes: dict[str, Node] = {}
+        self._endpoint_node_ids = {}
+        attributions: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for fqn in sorted(visible_fqns):
+            prefixes = sorted(node_prefixes.get(fqn, set())) or [""]
+            for prefix in prefixes:
+                node_id = _node_id(fqn, prefix)
+                self._endpoint_node_ids[(fqn, prefix)] = node_id
+                attribution = self._attribute_node(
+                    fqn, prefix, pid_index, now_mono
+                )
+                attributions[(fqn, prefix)] = attribution
+
+        pid_counts: dict[int, int] = {}
+        for attribution in attributions.values():
+            pid = attribution["pid"]
+            if pid is not None:
+                pid_counts[pid] = pid_counts.get(pid, 0) + 1
+
