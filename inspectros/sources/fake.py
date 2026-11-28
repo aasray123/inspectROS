@@ -118,3 +118,115 @@ def _system() -> dict[str, Any]:
         "memory_used_bytes": 8589934592,
     }
 
+
+def _demo_blueprint() -> dict[str, Any]:
+    nodes = [
+        _node(
+            "/talker#4101",
+            "/talker",
+            4101,
+            cpu_pct=3.2,
+            rss_bytes=104857600,
+            thread_count=8,
+        ),
+        _node(
+            "/listener#4102",
+            "/listener",
+            4102,
+            cpu_pct=1.1,
+            rss_bytes=94371840,
+            thread_count=6,
+        ),
+        _node(
+            "/camera#4103",
+            "/camera",
+            4103,
+            cpu_pct=12.4,
+            rss_bytes=209715200,
+            thread_count=12,
+        ),
+        _node(
+            "/image_monitor#4104",
+            "/image_monitor",
+            4104,
+            cpu_pct=4.5,
+            rss_bytes=125829120,
+            thread_count=7,
+        ),
+        _node(
+            "/planner#4105",
+            "/planner",
+            4105,
+            cpu_pct=7.8,
+            rss_bytes=157286400,
+            thread_count=9,
+        ),
+        _node(
+            "/controller#4106",
+            "/controller",
+            4106,
+            cpu_pct=9.1,
+            rss_bytes=178257920,
+            thread_count=10,
+        ),
+    ]
+    topics = [
+        _topic(
+            "/chatter",
+            "std_msgs/msg/String",
+            rate_hz=10.0,
+            received_bps=240.0,
+            message_bytes=24,
+            last_message_age_s=0.04,
+        ),
+        _topic(
+            "/image",
+            "sensor_msgs/msg/Image",
+            reliability="best_effort",
+            rate_hz=10.0,
+            received_bps=2304000.0,
+            message_bytes=230400,
+            last_message_age_s=0.05,
+        ),
+        _topic(
+            "/cmd_vel",
+            "geometry_msgs/msg/Twist",
+            rate_hz=20.0,
+            received_bps=1000.0,
+            message_bytes=50,
+            last_message_age_s=0.03,
+        ),
+        _topic(
+            "/joint_states",
+            "sensor_msgs/msg/JointState",
+            rate_hz=50.0,
+            received_bps=10000.0,
+            message_bytes=200,
+            last_message_age_s=0.02,
+        ),
+    ]
+    edges = [
+        _edge("/talker#4101", "/chatter", "publisher"),
+        _edge("/listener#4102", "/chatter", "subscriber"),
+        _edge("/camera#4103", "/image", "publisher"),
+        _edge("/image_monitor#4104", "/image", "subscriber"),
+        _edge("/planner#4105", "/cmd_vel", "publisher"),
+        _edge("/controller#4106", "/cmd_vel", "subscriber"),
+        _edge("/controller#4106", "/joint_states", "publisher"),
+    ]
+    return {
+        "v": SCHEMA_VERSION,
+        "seq": 0,
+        "ts": BASE_TS,
+        "source": "fake",
+        "host": "fake",
+        "domain": None,
+        "rmw": None,
+        "partial": False,
+        "errors": [],
+        "nodes": nodes,
+        "topics": topics,
+        "edges": edges,
+        "system": _system(),
+    }
+
