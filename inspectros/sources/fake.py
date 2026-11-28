@@ -230,3 +230,88 @@ def _demo_blueprint() -> dict[str, Any]:
         "system": _system(),
     }
 
+
+def _edge_blueprint() -> dict[str, Any]:
+    data = _demo_blueprint()
+    data["partial"] = True
+    data["errors"] = [
+        {
+            "code": "probe_limit",
+            "message": "topic cap reached; /big_data not measured",
+        }
+    ]
+
+    for node in data["nodes"]:
+        if node["fqn"] == "/planner":
+            node["pid"] = 4105
+            node["id"] = "/planner#4105"
+            node["attribution"] = _attribution(
+                "medium", True, "shared process with /controller"
+            )
+        elif node["fqn"] == "/controller":
+            node["pid"] = 4105
+            node["id"] = "/controller#4105"
+            node["attribution"] = _attribution(
+                "medium", True, "shared process with /planner"
+            )
+
+    for edge in data["edges"]:
+        if edge["node"].startswith("/planner#"):
+            edge["node"] = "/planner#4105"
+        elif edge["node"].startswith("/controller#"):
+            edge["node"] = "/controller#4105"
+
+    data["nodes"].extend(
+        [
+            _node(
+                "/remote_agent#remote",
+                "/remote_agent",
+                None,
+                pid_source=None,
+                is_local=False,
+                confidence="none",
+                reason="remote node: no local PID",
+                last_seen_age_s=0.4,
+            ),
+            _node(
+                "/old_talker#4199",
+                "/old_talker",
+                4199,
+                confidence="low",
+                reason="process exited; awaiting lease expiry",
+                last_seen_age_s=22.0,
+                stale=True,
+            ),
+        ]
+    )
+
+    data["topics"].extend(
+        [
+            _topic(
+                "/big_data",
+                "std_msgs/msg/ByteMultiArray",
+                message_bytes=2_000_000,
+                measurement="oversized",
+                last_seen_age_s=0.4,
+            ),
+            _topic(
+                "/old_topic",
+                "std_msgs/msg/String",
+                rate_hz=0.0,
+                received_bps=0.0,
+                measurement="no_data",
+                last_message_age_s=30.0,
+                last_seen_age_s=22.0,
+                stale=True,
+            ),
+        ]
+    )
+
+    data["edges"].extend(
+        [
+            _edge("/remote_agent#remote", "/big_data", "publisher"),
+            _edge("/old_talker#4199", "/old_topic", "publisher"),
+        ]
+    )
+    return data
+
