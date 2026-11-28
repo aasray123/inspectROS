@@ -904,3 +904,54 @@ class RosSource:
         self._reconcile_probes(topic_types, local_publishers, now_mono)
         self._check_oversized()
 
+        if len(local_publishers) > self.topic_limit:
+            errors.append(
+                SnapshotError(
+                    "probe_limit",
+                    f"{len(local_publishers)} topics; probing first "
+                    f"{self.topic_limit}",
+                )
+            )
+        for topic, message in sorted(self._probe_errors.items()):
+            errors.append(
+                SnapshotError("probe_error", f"{topic}: {message}")
+            )
+
+        for topic_name, type_name, publishers, subscribers in topic_entries:
+            profile = (
+                publishers[0].qos_profile
+                if publishers
+                else (
+                    subscribers[0].qos_profile if subscribers else None
+                )
+            )
+            qos = _qos_from_profile(profile) if profile else _unknown_qos()
+            (
+                measurement,
+                rate_hz,
+                received_bps,
+                message_bytes,
+                last_message_age_s,
+            ) = self._bandwidth_for(topic_name, topic_types, now_ns)
+            last_seen = self._topic_last_seen.get(topic_name, now_mono)
+            age = max(0.0, now_mono - last_seen)
+            data_stale = (
+                last_message_age_s is not None
+                and last_message_age_s > 5.0
+            )
+            topic_object = Topic(
+                name=topic_name,
+                type=type_name,
+                qos=qos,
+                rate_hz=rate_hz,
+                received_bps=received_bps,
+                message_bytes=message_bytes,
+                measurement=measurement,
+                last_message_age_s=last_message_age_s,
+                last_seen_age_s=age,
+                stale=data_stale,
+            )
+            current_topics[topic_name] = topic_object
+            self._topic_last_seen[topic_name] = now_mono
+            self._topic_cache[topic_name] = topic_object
+
