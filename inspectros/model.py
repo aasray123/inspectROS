@@ -78,3 +78,34 @@ class SnapshotError:
     message: str
 
 
+@dataclass(frozen=True)
+class Snapshot:
+    v: int
+    seq: int
+    ts: float
+    source: str
+    host: str
+    domain: int | None
+    rmw: str | None
+    partial: bool
+    errors: tuple[SnapshotError, ...]
+    nodes: tuple[Node, ...]
+    topics: tuple[Topic, ...]
+    edges: tuple[Edge, ...]
+    system: System
+
+    def node_by_id(self, node_id: str) -> Node | None:
+        return next((node for node in self.nodes if node.id == node_id), None)
+
+    def topic_by_name(self, name: str) -> Topic | None:
+        return next((topic for topic in self.topics if topic.name == name), None)
+
+    def edges_for(
+        self, *, node_id: str | None = None, topic: str | None = None
+    ) -> tuple[Edge, ...]:
+        edges = self.edges
+        if node_id is not None:
+            edges = tuple(edge for edge in edges if edge.node == node_id)
+        if topic is not None:
+            edges = tuple(edge for edge in edges if edge.topic == topic)
+        return edges
