@@ -870,3 +870,13 @@ class RosSource:
                 current_nodes[node_id] = node_object
                 self._node_last_seen[node_id] = now_mono
                 self._node_cache[node_id] = node_object
+
+        current_topics: dict[str, Topic] = {}
+        edge_keys: set[tuple[str, str, str]] = set()
+        local_ids = {
+            node_id
+            for node_id, node_object in current_nodes.items()
+            if node_object.is_local and not node_object.stale
+        }
+        local_publishers: set[str] = set()
+
