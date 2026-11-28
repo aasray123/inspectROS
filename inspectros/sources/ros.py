@@ -170,3 +170,529 @@ class _Probe:
     subscription: Any
     window: RateWindow
     type_name: str
+
+
+class RosSource:
+    """Collects the local ROS 2 graph, process stats, and topic bandwidth."""
+
+    name = "ros"
+
+    def __init__(self, *, topic_limit: int = 50, warmup_s: float = 2.0) -> None:
+        self.topic_limit = max(1, topic_limit)
+        self.warmup_s = max(0.0, warmup_s)
+        self._stop_event: threading.Event | None = None
+        self._rclpy: Any = None
+        self._context: Any = None
+        self._node: Any = None
+        self._executor: Any = None
+        self._probe_qos: Any = None
+        self._self_fqn = ""
+        self._seq = 0
+        self._warming_until = 0.0
+        self._node_cache: dict[str, Node] = {}
+        self._topic_cache: dict[str, Topic] = {}
+        self._node_last_seen: dict[str, float] = {}
+        self._topic_last_seen: dict[str, float] = {}
+        self._endpoint_node_ids: dict[tuple[str, str], str] = {}
+        self._last_snapshot: Snapshot | None = None
+        self._probes: dict[str, _Probe] = {}
+        self._oversized: dict[str, tuple[str, int]] = {}
+        self._probe_errors: dict[str, str] = {}
+        self._last_probe_reconcile = 0.0
+        self._gid_decoding: bool | None = None
+        self._local_host_prefix: bytes | None = None
+        self._proc_cpu: dict[int, tuple[float, float]] = {}
+        self._collection_process_cache: dict[int, dict[str, Any] | None] = {}
+        self._collection_ros_processes: (
+            list[tuple[int, list[str], dict[str, str]]] | None
+        ) = None
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _ensure_runtime(self) -> None:
+        if not rclpy_available():
+            raise RuntimeError(
+                "rclpy is not available. Use --fake or run inside the ROS "
+                "container."
+            )
+
+        import rclpy  # pyright: ignore[reportMissingImports]
+        from rclpy.context import Context  # pyright: ignore[reportMissingImports]
+        from rclpy.executors import SingleThreadedExecutor  # pyright: ignore[reportMissingImports]
+        from rclpy.qos import (  # pyright: ignore[reportMissingImports]
+            DurabilityPolicy,
+            HistoryPolicy,
+            QoSProfile,
+            ReliabilityPolicy,
+        )
+
+        os.environ.setdefault("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+
+        self._rclpy = rclpy
+        self._context = Context()
+        rclpy.init(args=None, context=self._context)
+        self._node = rclpy.create_node(
+            f"_inspectros_{os.getpid()}",
+            namespace=INSPECTROS_NAMESPACE,
+            context=self._context,
+            use_global_arguments=False,
+            enable_rosout=False,
+            start_parameter_services=False,
+        )
+        self._executor = SingleThreadedExecutor(context=self._context)
+        self._executor.add_node(self._node)
+        self._probe_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+        )
+        self._self_fqn = self._node.get_fully_qualified_name()
+        self._warming_until = time.monotonic() + WARMUP_S
+        self._seq = 0
+        self._node_cache.clear()
+        self._topic_cache.clear()
+        self._node_last_seen.clear()
+        self._topic_last_seen.clear()
+        self._endpoint_node_ids.clear()
+        self._last_snapshot = None
+        self._probes.clear()
+        self._oversized.clear()
+        self._probe_errors.clear()
+        self._last_probe_reconcile = 0.0
+        self._gid_decoding = None
+        self._local_host_prefix = None
+        self._proc_cpu.clear()
+
+    def _shutdown_runtime(self) -> None:
+        for topic in list(self._probes):
+            self._destroy_probe(topic)
+        if self._executor is not None:
+            try:
+                self._executor.shutdown()
+            except Exception:
+                pass
+            self._executor = None
+        if self._node is not None:
+            try:
+                self._node.destroy_node()
+            except Exception:
+                pass
+            self._node = None
+        if self._context is not None and self._rclpy is not None:
+            try:
+                if self._rclpy.ok(context=self._context):
+                    self._rclpy.shutdown(context=self._context)
+            except Exception:
+                pass
+            self._context = None
+        self._rclpy = None
+        self._probe_qos = None
+
+    def snapshot(self) -> Snapshot:
+        """Initialize, warm up discovery/probes, collect one snapshot, stop."""
+        self._ensure_runtime()
+        try:
+            deadline = time.monotonic() + self.warmup_s
+            while time.monotonic() < deadline:
+                self._executor.spin_once(timeout_sec=0.05)
+            self._warming_until = 0.0
+            self._collect()
+            probe_deadline = time.monotonic() + PROBE_WARMUP_S
+            while time.monotonic() < probe_deadline:
+                self._executor.spin_once(timeout_sec=0.05)
+            snapshot = self._collect()
+            self._last_snapshot = snapshot
+            return snapshot
+        finally:
+            self._shutdown_runtime()
+
+    def start(self, bus: SnapshotBus, stop_event: threading.Event) -> None:
+        self._stop_event = stop_event
+        try:
+            self._ensure_runtime()
+        except Exception as exc:
+            bus.publish(self._fatal(None, exc))
+            return
+
+        next_sample = time.monotonic()
+        try:
+            while not stop_event.is_set():
+                self._executor.spin_once(timeout_sec=0.05)
+                now = time.monotonic()
+                if now < next_sample:
+                    continue
+                try:
+                    snapshot = self._collect()
+                except Exception as exc:
+                    bus.publish(self._fatal(self._last_snapshot, exc))
+                    break
+                self._last_snapshot = snapshot
+                bus.publish(snapshot)
+                next_sample += NODE_SAMPLE_S
+                if next_sample < now:
+                    next_sample = now + NODE_SAMPLE_S
+        finally:
+            self._shutdown_runtime()
+
+    def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    # -- errors ------------------------------------------------------------
+
+    def _rmw(self) -> str:
+        if self._rclpy is not None:
+            try:
+                return self._rclpy.get_rmw_implementation_identifier()
+            except Exception:
+                pass
+        return os.environ.get("RMW_IMPLEMENTATION", "unknown")
+
+    def _fatal(self, last: Snapshot | None, exc: Exception) -> Snapshot:
+        error = SnapshotError("fatal", f"{type(exc).__name__}: {exc}")
+        now = time.time()
+        if last is not None:
+            return replace(
+                last,
+                seq=last.seq + 1,
+                ts=now,
+                partial=True,
+                errors=last.errors + (error,),
+            )
+        return Snapshot(
+            v=SCHEMA_VERSION,
+            seq=1,
+            ts=now,
+            source="ros",
+            host=socket.gethostname(),
+            domain=_domain(),
+            rmw=self._rmw(),
+            partial=True,
+            errors=(error,),
+            nodes=(),
+            topics=(),
+            edges=(),
+            system=_system(),
+        )
+
+    # -- process attribution ----------------------------------------------
+
+    def _pid_index(self) -> dict[int, list[int]]:
+        index: dict[int, list[int]] = {}
+        try:
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                index.setdefault(pid & 0xFFFF, []).append(pid)
+        except OSError:
+            pass
+        return index
+
+    def _process_info(self, pid: int, now_mono: float) -> dict[str, Any] | None:
+        if pid in self._collection_process_cache:
+            return self._collection_process_cache[pid]
+        info: dict[str, Any] | None = None
+        try:
+            process = psutil.Process(pid)
+            if process.status() == psutil.STATUS_ZOMBIE:
+                self._collection_process_cache[pid] = None
+                return None
+            cpu_times = process.cpu_times()
+            cpu_seconds = cpu_times.user + cpu_times.system
+            previous = self._proc_cpu.get(pid)
+            if previous is None:
+                cpu_pct = 0.0
+            else:
+                previous_seconds, previous_mono = previous
+                elapsed = max(now_mono - previous_mono, 1e-6)
+                cpu_pct = max(
+                    0.0,
+                    (cpu_seconds - previous_seconds) / elapsed * 100.0,
+                )
+            self._proc_cpu[pid] = (cpu_seconds, now_mono)
+            memory = process.memory_info()
+            try:
+                environ = process.environ()
+            except (psutil.AccessDenied, psutil.ZombieProcess):
+                environ = {}
+            try:
+                cmdline = process.cmdline()
+            except (psutil.AccessDenied, psutil.ZombieProcess):
+                cmdline = []
+            info = {
+                "cpu_pct": round(
+                    min(cpu_pct, 100.0 * (os.cpu_count() or 1)), 1
+                ),
+                "rss_bytes": int(memory.rss),
+                "thread_count": int(process.num_threads()),
+                "cmdline": cmdline,
+                "environ": environ,
+                "create_time": process.create_time(),
+            }
+        except (
+            psutil.NoSuchProcess,
+            psutil.AccessDenied,
+            psutil.ZombieProcess,
+        ):
+            self._proc_cpu.pop(pid, None)
+            info = None
+        self._collection_process_cache[pid] = info
+        return info
+
+    def _ros_processes(self) -> list[tuple[int, list[str], dict[str, str]]]:
+        if self._collection_ros_processes is not None:
+            return self._collection_ros_processes
+
+        result: list[tuple[int, list[str], dict[str, str]]] = []
+        for process in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                cmdline = process.info["cmdline"] or []
+                text = " ".join(cmdline)
+                if "--ros-args" not in text and "/opt/ros/" not in text:
+                    continue
+                try:
+                    environ = process.environ()
+                except (psutil.AccessDenied, psutil.ZombieProcess):
+                    environ = {}
+                result.append((process.pid, cmdline, environ))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        self._collection_ros_processes = result
+        return result
+
+    def _self_test(self, gid: list[int] | tuple[int, ...]) -> None:
+        if self._gid_decoding is not None:
+            return
+        values = list(gid)
+        if (
+            len(values) >= 6
+            and values[0] == FASTDDS_VENDOR[0]
+            and values[1] == FASTDDS_VENDOR[1]
+            and decode_pid16(bytes(values)) == (os.getpid() & 0xFFFF)
+        ):
+            self._gid_decoding = True
+            self._local_host_prefix = bytes(values[:4])
+        else:
+            self._gid_decoding = False
+
+    def _attribute_node(
+        self,
+        fqn: str,
+        prefix: str,
+        pid_index: dict[int, list[int]],
+        now_mono: float,
+    ) -> dict[str, Any]:
+        collector_domain = os.environ.get("ROS_DOMAIN_ID", "0")
+        none_result = {
+            "pid": None,
+            "pid_source": None,
+            "is_local": True,
+            "confidence": "none",
+            "reason": "no_endpoint",
+            "info": None,
+        }
+        if not prefix:
+            return none_result
+
+        prefix_bytes = bytes.fromhex(prefix)
+        if self._gid_decoding is True:
+            if (
+                self._local_host_prefix is not None
+                and prefix_bytes[:4] != self._local_host_prefix
+            ):
+                return {
+                    "pid": None,
+                    "pid_source": None,
+                    "is_local": False,
+                    "confidence": "none",
+                    "reason": "remote_host",
+                    "info": None,
+                }
+
+            pid16 = decode_pid16(prefix_bytes)
+            scored: list[tuple[int, int, dict[str, Any]]] = []
+            domain_mismatch = False
+            for pid in pid_index.get(pid16, []):
+                info = self._process_info(pid, now_mono)
+                if info is None:
+                    continue
+                if info["environ"].get("ROS_DOMAIN_ID", "0") != collector_domain:
+                    domain_mismatch = True
+                    continue
+                scored.append((name_score(info["cmdline"], fqn), pid, info))
+
+            if not scored:
+                return {
+                    "pid": None,
+                    "pid_source": None,
+                    "is_local": True,
+                    "confidence": "none",
+                    "reason": "domain_mismatch" if domain_mismatch else "pid_gone",
+                    "info": None,
+                }
+
+            scored.sort(key=lambda item: item[0], reverse=True)
+            top_score, top_pid, top_info = scored[0]
+            if len(scored) > 1 and scored[1][0] == top_score:
+                return {
+                    "pid": None,
+                    "pid_source": None,
+                    "is_local": True,
+                    "confidence": "low",
+                    "reason": "ambiguous",
+                    "info": None,
+                }
+
+            if top_score >= 3:
+                confidence = "high"
+                reason = None
+            else:
+                confidence = "medium"
+                reason = "pid_unverified"
+            return {
+                "pid": top_pid,
+                "pid_source": "dds_guid",
+                "is_local": True,
+                "confidence": confidence,
+                "reason": reason,
+                "info": top_info,
+            }
+
+        # GUID decoding unavailable: conservative name matching only.
+        matches: list[tuple[int, dict[str, Any]]] = []
+        for pid, cmdline, environ in self._ros_processes():
+            if environ.get("ROS_DOMAIN_ID", "0") != collector_domain:
+                continue
+            if name_score(cmdline, fqn) >= 3:
+                info = self._process_info(pid, now_mono)
+                if info is not None:
+                    matches.append((pid, info))
+        if len(matches) == 1:
+            pid, info = matches[0]
+            return {
+                "pid": pid,
+                "pid_source": "proc_match",
+                "is_local": True,
+                "confidence": "medium",
+                "reason": "proc_name",
+                "info": info,
+            }
+        return {
+            "pid": None,
+            "pid_source": None,
+            "is_local": True,
+            "confidence": "none",
+            "reason": "ambiguous" if matches else "no_match",
+            "info": None,
+        }
+
+    # -- bandwidth probes --------------------------------------------------
+
+    def _destroy_probe(self, topic: str) -> None:
+        probe = self._probes.pop(topic, None)
+        if probe is None:
+            return
+        try:
+            self._node.destroy_subscription(probe.subscription)
+        except Exception:
+            pass
+
+    def _create_probe(self, topic: str, type_name: str) -> None:
+        try:
+            message_class = _message_class(type_name)
+        except Exception as exc:
+            self._probe_errors[topic] = f"type unavailable: {exc}"
+            return
+
+        window = RateWindow()
+
+        def on_raw(data: Any) -> None:
+            window.add(time.monotonic_ns(), len(data))
+
+        try:
+            subscription = self._node.create_subscription(
+                message_class,
+                topic,
+                on_raw,
+                self._probe_qos,
+                raw=True,
+            )
+        except Exception as exc:
+            self._probe_errors[topic] = f"probe failed: {exc}"
+            return
+
+        self._probes[topic] = _Probe(subscription, window, type_name)
+        self._probe_errors.pop(topic, None)
+
+    def _reconcile_probes(
+        self,
+        topic_types: dict[str, str],
+        local_publishers: set[str],
+        now_mono: float,
+    ) -> None:
+        if now_mono - self._last_probe_reconcile < PROBE_RECONCILE_S:
+            return
+        self._last_probe_reconcile = now_mono
+
+        desired = sorted(local_publishers)[: self.topic_limit]
+        desired_set = set(desired)
+
+        for topic in list(self._probes):
+            if topic not in desired_set:
+                self._destroy_probe(topic)
+
+        for topic in desired:
+            if topic in self._oversized:
+                continue
+            type_name = topic_types.get(topic)
+            if not type_name:
+                continue
+            existing = self._probes.get(topic)
+            if existing is not None and existing.type_name != type_name:
+                self._destroy_probe(topic)
+                existing = None
+            if existing is None:
+                self._create_probe(topic, type_name)
+
+        for topic, (type_name, _size) in list(self._oversized.items()):
+            if topic_types.get(topic) != type_name:
+                del self._oversized[topic]
+        for topic in list(self._probe_errors):
+            if topic not in desired_set:
+                del self._probe_errors[topic]
+
+    def _check_oversized(self) -> None:
+        for topic, probe in list(self._probes.items()):
+            if probe.window.max_size > MAX_MESSAGE_BYTES:
+                self._oversized[topic] = (probe.type_name, probe.window.max_size)
+                self._destroy_probe(topic)
+
+    def _bandwidth_for(
+        self,
+        topic: str,
+        topic_types: dict[str, str],
+        now_ns: int,
+    ) -> tuple[str, float | None, float | None, int | None, float | None]:
+        oversized = self._oversized.get(topic)
+        if oversized is not None and topic_types.get(topic) == oversized[0]:
+            return "oversized", None, None, oversized[1], None
+
+        probe = self._probes.get(topic)
+        if probe is None:
+            return "not_measured", None, None, None, None
+
+        rates = probe.window.rates(now_ns)
+        age = probe.window.last_message_age_s(now_ns)
+        if rates is None:
+            return "no_data", None, None, None, age
+        bytes_per_sec, messages_per_sec = rates
+        return (
+            "measured",
+            round(messages_per_sec, 1),
+            round(bytes_per_sec, 1),
+            probe.window.last_size,
+            age,
+        )
+
