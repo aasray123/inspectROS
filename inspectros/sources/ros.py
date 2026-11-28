@@ -729,3 +729,74 @@ class RosSource:
                 SnapshotError("graph_error", f"node discovery failed: {exc}")
             )
 
+        topic_entries: list[
+            tuple[str, str, tuple[Any, ...], tuple[Any, ...]]
+        ] = []
+        node_prefixes: dict[str, set[str]] = {}
+
+        try:
+            for topic_name, types in node.get_topic_names_and_types():
+                if topic_name in SYSTEM_TOPICS or topic_name.startswith(
+                    INSPECTROS_NAMESPACE
+                ):
+                    continue
+                if not types:
+                    errors.append(
+                        SnapshotError(
+                            "mixed_topic_types",
+                            f"{topic_name}: no type reported",
+                        )
+                    )
+                    continue
+                sorted_types = sorted(types)
+                type_name = sorted_types[0]
+                if not type_name:
+                    errors.append(
+                        SnapshotError(
+                            "mixed_topic_types",
+                            f"{topic_name}: empty type reported",
+                        )
+                    )
+                    continue
+                if len(sorted_types) > 1:
+                    errors.append(
+                        SnapshotError(
+                            "mixed_topic_types",
+                            f"{topic_name}: {', '.join(sorted_types)}",
+                        )
+                    )
+                try:
+                    publishers = tuple(
+                        node.get_publishers_info_by_topic(topic_name)
+                    )
+                    subscribers = tuple(
+                        node.get_subscriptions_info_by_topic(topic_name)
+                    )
+                except Exception as exc:
+                    errors.append(
+                        SnapshotError(
+                            "graph_error",
+                            f"{topic_name}: endpoint query failed: {exc}",
+                        )
+                    )
+                    publishers, subscribers = (), ()
+
+                topic_entries.append(
+                    (topic_name, type_name, publishers, subscribers)
+                )
+                for endpoint in (*publishers, *subscribers):
+                    if endpoint.node_name.startswith("_"):
+                        continue
+                    fqn = _fqn(
+                        endpoint.node_namespace, endpoint.node_name
+                    )
+                    if fqn == self._self_fqn:
+                        continue
+                    prefix = _prefix(endpoint.endpoint_gid)
+                    if prefix:
+                        node_prefixes.setdefault(fqn, set()).add(prefix)
+        except Exception as exc:
+            errors.append(
+                SnapshotError("graph_error", f"topic discovery failed: {exc}")
+            )
+
