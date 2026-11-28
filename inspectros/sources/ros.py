@@ -800,3 +800,20 @@ class RosSource:
                 SnapshotError("graph_error", f"topic discovery failed: {exc}")
             )
 
+        # /parameter_events covers node prefixes and the collector self-test.
+        try:
+            for endpoint in node.get_publishers_info_by_topic(
+                "/parameter_events"
+            ):
+                fqn = _fqn(endpoint.node_namespace, endpoint.node_name)
+                if fqn == self._self_fqn:
+                    self._self_test(endpoint.endpoint_gid)
+                    continue
+                if endpoint.node_name.startswith("_"):
+                    continue
+                prefix = _prefix(endpoint.endpoint_gid)
+                if prefix:
+                    node_prefixes.setdefault(fqn, set()).add(prefix)
+        except Exception:
+            pass
+
