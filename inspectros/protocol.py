@@ -204,7 +204,7 @@ def _system_from_dict(data: Any) -> System:
         )
     return System(
         cpu_count=_int(_require(data, "cpu_count", ctx), f"{ctx}.cpu_count"),
-        load_avg=load_avg,
+        load_avg=load_avg,  # pyright: ignore[reportArgumentType]
         memory_total_bytes=_int(
             _require(data, "memory_total_bytes", ctx),
             f"{ctx}.memory_total_bytes",
