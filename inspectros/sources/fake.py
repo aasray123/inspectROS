@@ -333,9 +333,7 @@ class FakeSource:
         self.host = host
         self._rng = random.Random(seed)
         self._seq = 0
-        self._blueprint = (
-            _edge_blueprint() if scenario == "edge" else _demo_blueprint()
-        )
+        self._blueprint = _edge_blueprint() if scenario == "edge" else _demo_blueprint()
         self._blueprint["host"] = host
 
     def snapshot(self) -> Snapshot:
@@ -366,8 +364,7 @@ class FakeSource:
             )
             if topic["received_bps"] is not None:
                 topic["received_bps"] = round(
-                    topic["received_bps"]
-                    * (1.0 + self._rng.uniform(-0.01, 0.01)),
+                    topic["received_bps"] * (1.0 + self._rng.uniform(-0.01, 0.01)),
                     1,
                 )
 

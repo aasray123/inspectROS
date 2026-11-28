@@ -14,7 +14,7 @@ class Source(Protocol):
 
     name: str
 
-    def snapshot(self) -> Snapshot:
+    def snapshot(self) -> Snapshot:  # pyright: ignore[reportReturnType]
         """Produce one snapshot synchronously."""
 
     def start(self, bus: SnapshotBus, stop_event: threading.Event) -> None:
