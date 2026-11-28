@@ -696,3 +696,36 @@ class RosSource:
             age,
         )
 
+    # -- collection --------------------------------------------------------
+
+    def _collect(self) -> Snapshot:
+        node = self._node
+        now_mono = time.monotonic()
+        now_ns = time.monotonic_ns()
+        now_wall = time.time()
+        errors: list[SnapshotError] = []
+        self._collection_process_cache = {}
+        self._collection_ros_processes = None
+
+        if now_mono < self._warming_until:
+            errors.append(
+                SnapshotError(
+                    "discovery_warming_up",
+                    "graph discovery is still settling",
+                )
+            )
+
+        visible_fqns: set[str] = set()
+        try:
+            for name, namespace in node.get_node_names_and_namespaces():
+                if name.startswith("_"):
+                    continue
+                fqn = _fqn(namespace, name)
+                if fqn == self._self_fqn:
+                    continue
+                visible_fqns.add(fqn)
+        except Exception as exc:
+            errors.append(
+                SnapshotError("graph_error", f"node discovery failed: {exc}")
+            )
+
