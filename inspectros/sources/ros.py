@@ -955,3 +955,19 @@ class RosSource:
             self._topic_last_seen[topic_name] = now_mono
             self._topic_cache[topic_name] = topic_object
 
+        for node_id, node_object in list(self._node_cache.items()):
+            if node_id in current_nodes:
+                continue
+            age = max(
+                0.0, now_mono - self._node_last_seen.get(node_id, now_mono)
+            )
+            if age <= STALE_AFTER_S:
+                stale = replace(
+                    node_object, last_seen_age_s=age, stale=True
+                )
+                current_nodes[node_id] = stale
+                self._node_cache[node_id] = stale
+            else:
+                del self._node_cache[node_id]
+                self._node_last_seen.pop(node_id, None)
+
