@@ -880,3 +880,27 @@ class RosSource:
         }
         local_publishers: set[str] = set()
 
+        for topic_name, type_name, publishers, subscribers in topic_entries:
+            for role, endpoints in (
+                ("publisher", publishers),
+                ("subscriber", subscribers),
+            ):
+                for endpoint in endpoints:
+                    fqn = _fqn(endpoint.node_namespace, endpoint.node_name)
+                    prefix = _prefix(endpoint.endpoint_gid)
+                    node_id = self._endpoint_node_ids.get((fqn, prefix))
+                    if node_id is not None:
+                        edge_keys.add((node_id, topic_name, role))
+                        if (
+                            role == "publisher"
+                            and node_id in local_ids
+                        ):
+                            local_publishers.add(topic_name)
+
+        topic_types = {
+            topic_name: type_name
+            for topic_name, type_name, _publishers, _subscribers in topic_entries
+        }
+        self._reconcile_probes(topic_types, local_publishers, now_mono)
+        self._check_oversized()
+
