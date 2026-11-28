@@ -838,3 +838,35 @@ class RosSource:
             if pid is not None:
                 pid_counts[pid] = pid_counts.get(pid, 0) + 1
 
+        for fqn in sorted(visible_fqns):
+            prefixes = sorted(node_prefixes.get(fqn, set())) or [""]
+            for prefix in prefixes:
+                node_id = _node_id(fqn, prefix)
+                attribution = attributions[(fqn, prefix)]
+                info = attribution["info"]
+                pid = attribution["pid"]
+                last_seen = self._node_last_seen.get(node_id, now_mono)
+                age = max(0.0, now_mono - last_seen)
+                node_object = Node(
+                    id=node_id,
+                    fqn=fqn,
+                    name=fqn.rsplit("/", 1)[-1],
+                    namespace=fqn.rsplit("/", 1)[0] or "/",
+                    pid=pid,
+                    pid_source=attribution["pid_source"],
+                    is_local=attribution["is_local"],
+                    attribution=Attribution(
+                        attribution["confidence"],
+                        pid is not None
+                        and pid_counts.get(pid, 0) > 1,
+                        attribution["reason"],
+                    ),
+                    cpu_pct=info["cpu_pct"] if info else None,
+                    rss_bytes=info["rss_bytes"] if info else None,
+                    thread_count=info["thread_count"] if info else None,
+                    last_seen_age_s=age,
+                    stale=False,
+                )
+                current_nodes[node_id] = node_object
+                self._node_last_seen[node_id] = now_mono
+                self._node_cache[node_id] = node_object
