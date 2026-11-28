@@ -988,3 +988,26 @@ class RosSource:
                 del self._topic_cache[topic_name]
                 self._topic_last_seen.pop(topic_name, None)
 
+        self._seq += 1
+        return Snapshot(
+            v=SCHEMA_VERSION,
+            seq=self._seq,
+            ts=now_wall,
+            source="ros",
+            host=socket.gethostname(),
+            domain=_domain(),
+            rmw=self._rmw(),
+            partial=bool(errors),
+            errors=tuple(errors),
+            nodes=tuple(
+                sorted(current_nodes.values(), key=lambda item: item.fqn)
+            ),
+            topics=tuple(
+                sorted(current_topics.values(), key=lambda item: item.name)
+            ),
+            edges=tuple(
+                Edge(node_id, topic, role)
+                for node_id, topic, role in sorted(edge_keys)
+            ),
+            system=_system(),
+        )
