@@ -315,3 +315,68 @@ def _edge_blueprint() -> dict[str, Any]:
     )
     return data
 
+
+class FakeSource:
+    """Deterministic fake source for development without ROS."""
+
+    name = "fake"
+
+    def __init__(
+        self, seed: int = 7, scenario: str = "demo", host: str = "fake"
+    ) -> None:
+        if scenario not in SCENARIOS:
+            raise ValueError(
+                f"unknown scenario {scenario!r}; expected one of {SCENARIOS}"
+            )
+        self.seed = seed
+        self.scenario = scenario
+        self.host = host
+        self._rng = random.Random(seed)
+        self._seq = 0
+        self._blueprint = (
+            _edge_blueprint() if scenario == "edge" else _demo_blueprint()
+        )
+        self._blueprint["host"] = host
+
+    def snapshot(self) -> Snapshot:
+        self._seq += 1
+        data = copy.deepcopy(self._blueprint)
+        data["seq"] = self._seq
+        data["ts"] = BASE_TS + float(self._seq)
+
+        for node in data["nodes"]:
+            if node["stale"] or node["cpu_pct"] is None:
+                continue
+            node["cpu_pct"] = round(
+                max(
+                    0.0,
+                    min(
+                        100.0,
+                        node["cpu_pct"] + self._rng.uniform(-0.3, 0.3),
+                    ),
+                ),
+                1,
+            )
+
+        for topic in data["topics"]:
+            if topic["measurement"] != "measured" or topic["rate_hz"] is None:
+                continue
+            topic["rate_hz"] = round(
+                max(0.0, topic["rate_hz"] + self._rng.uniform(-0.2, 0.2)), 1
+            )
+            if topic["received_bps"] is not None:
+                topic["received_bps"] = round(
+                    topic["received_bps"]
+                    * (1.0 + self._rng.uniform(-0.01, 0.01)),
+                    1,
+                )
+
+        return snapshot_from_dict(data)
+
+    def start(self, bus: SnapshotBus, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
+            bus.publish(self.snapshot())
+            stop_event.wait(1.0)
+
+    def stop(self) -> None:
+        return None
